@@ -213,8 +213,14 @@ private def setParent (db : Conn) (child : IssueId) (parent : Option IssueId) : 
   db exec!"UPDATE issues SET parent_id = {parent} WHERE id = {child}"
 
 /-- Replace the dependency set of `issue`. Self-dependencies are dropped; no acyclicity is
-    imposed (the dependency graph may contain cycles). -/
+    imposed (the dependency graph may contain cycles). An id naming no issue is a validation error
+    rather than the foreign-key failure it would otherwise surface as; its wording is the one the
+    API also gives for an issue the actor may not see (`ensureDependenciesVisible`). -/
 private def setDependencies (db : Conn) (issue : IssueId) (deps : Array IssueId) : IO Unit := do
+  for d in deps do
+    if d.val != issue.val then
+      let found ← (← db query!"SELECT id FROM issues WHERE id = {d}" as IssueId).toArray
+      if found.isEmpty then validationError s!"dependency issue {d.val} not found"
   db exec!"DELETE FROM issue_dependencies WHERE issue_id = {issue}"
   for d in deps do
     if d.val != issue.val then
@@ -558,6 +564,22 @@ def listIssueIndex (db : Conn) (actorGroups : Option (Array GroupId))
   SQLite.NullableQueryParam.bind stmt 2 qId
   pure ((← (stmt.resultsAs IndexRow).toArray).map IndexRow.toEntry)
 
+/-- The chain above `id`, root first, provided `id` itself passes the SQL predicate
+    `startFilter` over `issues i`; empty otherwise. -/
+private def ancestorChain (db : Conn) (id : IssueId) (startFilter : String) :
+    IO (Array IssueIndexEntry) := do
+  let rows ← queryAll db IndexRow
+    ("WITH RECURSIVE chain(id, title, parent_id, depth) AS (
+        SELECT i.id, i.title, i.parent_id, 0 FROM issues i
+         WHERE i.id = " ++ toString id.val ++ " AND (" ++ startFilter ++ ")
+        UNION ALL
+        SELECT i.id, i.title, i.parent_id, c.depth + 1
+          FROM issues i JOIN chain c ON i.id = c.parent_id
+         WHERE c.depth < 64
+      )
+      SELECT id, title, parent_id FROM chain WHERE depth > 0 ORDER BY depth DESC")
+  pure (rows.map IndexRow.toEntry)
+
 /-- The containment path above `id`: its parent, its parent's parent, and so on, root first and
     excluding `id` itself.
 
@@ -571,18 +593,15 @@ def listIssueIndex (db : Conn) (actorGroups : Option (Array GroupId))
     The depth bound is a guard against a cycle in the parent chain, which nothing should be able to
     create (`createIssue`/`updateIssue` check) but which a chain-walking query must not hang on. -/
 def issueAncestors (db : Conn) (id : IssueId) (actorGroups : Option (Array GroupId)) :
-    IO (Array IssueIndexEntry) := do
-  let rows ← queryAll db IndexRow
-    ("WITH RECURSIVE chain(id, title, parent_id, depth) AS (
-        SELECT i.id, i.title, i.parent_id, 0 FROM issues i
-         WHERE i.id = " ++ toString id.val ++ " AND (" ++ visibilitySql actorGroups ++ ")
-        UNION ALL
-        SELECT i.id, i.title, i.parent_id, c.depth + 1
-          FROM issues i JOIN chain c ON i.id = c.parent_id
-         WHERE c.depth < 64
-      )
-      SELECT id, title, parent_id FROM chain WHERE depth > 0 ORDER BY depth DESC")
-  pure (rows.map IndexRow.toEntry)
+    IO (Array IssueIndexEntry) :=
+  ancestorChain db id (visibilitySql actorGroups)
+
+/-- `issueAncestors` for an issue the caller has already established the reader may see, so the
+    hidden set is not built again: inheritance makes every ancestor of a visible issue visible too.
+    For a caller answering about many issues it has just filtered in one statement, where checking
+    each again would rebuild the hidden set once per issue. -/
+def ancestorsOfVisible (db : Conn) (id : IssueId) : IO (Array IssueIndexEntry) :=
+  ancestorChain db id "1"
 
 private structure GraphRow where
   id : IssueId

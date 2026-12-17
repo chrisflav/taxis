@@ -35,6 +35,15 @@ def ownRepo? (db : Db.Conn) (id : IssueId) : IO (Option RepoRef) := do
     if let some ref ← artifactRepo? artifact then return some ref
   return none
 
+/-- The repository named by the nearest issue on an ancestor chain (root first, as
+    `Db.issueAncestors` returns it) that names any. -/
+private def nearestAncestorRepo? (db : Db.Conn) (chain : Array IssueIndexEntry) :
+    IO (Option RepoRef) := do
+  -- Reversed to walk outwards from the issue: the nearest ancestor's answer is the one that wins.
+  for ancestor in chain.reverse do
+    if let some ref ← ownRepo? db ancestor.id then return some ref
+  return none
+
 /-- The repository an issue is about: named by one of its own artifacts, or by the nearest
     ancestor that names one.
 
@@ -49,10 +58,14 @@ def ownRepo? (db : Db.Conn) (id : IssueId) : IO (Option RepoRef) := do
 def issueRepo? (db : Db.Conn) (id : IssueId) (actorGroups : Option (Array GroupId)) :
     IO (Option RepoRef) := do
   if let some ref ← ownRepo? db id then return some ref
-  -- Root-first as it comes back, so reversed to walk outwards from the issue: the nearest
-  -- ancestor's answer is the one that wins.
-  for ancestor in (← Db.issueAncestors db id actorGroups).reverse do
-    if let some ref ← ownRepo? db ancestor.id then return some ref
-  return none
+  nearestAncestorRepo? db (← Db.issueAncestors db id actorGroups)
+
+/-- `issueRepo?` for an issue the caller already knows the reader may see — one out of a list just
+    filtered by visibility, say. Every ancestor of a visible issue is visible too, so the chain is
+    read without the visibility check, which would otherwise rebuild the reader's hidden set for
+    each issue asked about. -/
+def visibleIssueRepo? (db : Db.Conn) (id : IssueId) : IO (Option RepoRef) := do
+  if let some ref ← ownRepo? db id then return some ref
+  nearestAncestorRepo? db (← Db.ancestorsOfVisible db id)
 
 end Taxis.Repo

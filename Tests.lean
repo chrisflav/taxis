@@ -374,6 +374,118 @@ private def inheritedVisibilityChecks : IO (List (String × Bool)) := do
     ("an outsider cannot delete a hidden descendant", !(← send o .delete (issue grandchild) "")),
     ("the grandchild survived", (← get m (issue grandchild)).isSome),
     ("a member can edit it", ← send m .patch (issue grandchild) (Json.mkObj [("title", "secret gc")]).compress)]
+  -- Everything hanging off a hidden descendant answers an outsider with the `404` a missing id
+  -- gets, and is left as it was.
+  let (art, chk, rr, note) ← ctx.withDb fun db => do
+    let art ← createArtifact db grandchild.id
+      { kind := "repository", payload := Json.mkObj [("url", "https://github.com/private/thing")] }
+    let _ ← createArtifact db root.id
+      { kind := "repository", payload := Json.mkObj [("url", "https://github.com/private/root")] }
+    let chk ← createCheck db grandchild.id { kind := "dependencies-complete" }
+    -- The outsider is the one asked to review: who may withdraw a request is checked after
+    -- visibility, so a `403` cannot stand in for the `404`.
+    let rr ← requestReview db grandchild.id outsider.id (some member.id)
+    let notes ← listNotifications db outsider.id (some #[staff.id])
+    pure (art, chk, rr, notes[0]!)
+  let call (actor : Option Actor) (method : Std.Http.Method) (segments : List String)
+      (body : String := "") (query : List (String × String) := []) : IO (Except ApiError Json) := do
+    let req : Req := { method, segments, query := fun k => query.lookup k, body, actor }
+    match ← (dispatch ctx req).run with
+    | .ok r => pure (.ok r.body)
+    | .error e => pure (.error e)
+  let isNotFound (r : Except ApiError Json) : Bool := r matches .error (.notFound _)
+  let artifactBody := (Json.mkObj [("kind", "repository"),
+    ("payload", Json.mkObj [("url", "https://github.com/o/r")])]).compress
+  out := out ++ [
+    ("an outsider cannot attach an artifact to a hidden descendant",
+      isNotFound (← call o .post (issue grandchild ++ ["artifacts"]) artifactBody)),
+    ("an outsider cannot delete a hidden descendant's artifact",
+      isNotFound (← call o .delete ["artifacts", toString art.id.val])),
+    ("the artifact survived", (← ctx.withDb (getArtifact · art.id)).isSome),
+    ("an outsider cannot run a hidden descendant's check",
+      isNotFound (← call o .post ["checks", toString chk.id.val, "run"])),
+    ("a member can run it", (← call m .post ["checks", toString chk.id.val, "run"]) matches .ok _),
+    ("an outsider cannot withdraw a review request on a hidden descendant",
+      isNotFound (← call o .delete ["review-requests", toString rr.id.val])),
+    ("the review request survived", (← ctx.withDb (getReviewRequest · rr.id)).isSome),
+    ("an outsider cannot unsubscribe from a hidden descendant",
+      isNotFound (← call o .post (issue grandchild ++ ["unsubscribe"]))),
+    ("…and so stays a participant", ← ctx.withDb (isParticipant · grandchild.id outsider.id)),
+    ("an outsider cannot mark a hidden issue's notification read",
+      isNotFound (← call o .post ["me", "notifications", toString note.id.val, "read"])),
+    ("…nor done",
+      isNotFound (← call o .post ["me", "notifications", toString note.id.val, "done"])),
+    ("the notification is untouched",
+      (← ctx.withDb (listNotifications · outsider.id (some #[staff.id]))).all
+        (fun n => !n.read && !n.done))]
+  -- A dependency on a hidden issue is refused exactly as one on a missing issue is; one the issue
+  -- already has is kept when an edit sends the whole set back.
+  let depsBody (ds : List IssueId) : String :=
+    (Json.mkObj [("dependencies", toJson ds.toArray)]).compress
+  let refusal (r : Except ApiError Json) : Option String :=
+    match r with | .error (.unprocessable msg) => some msg | _ => none
+  let missing : IssueId := ⟨999999⟩
+  let onHidden ← call o .patch (issue pub) (depsBody [grandchild.id])
+  let onMissing ← call o .patch (issue pub) (depsBody [missing])
+  out := out ++ [
+    ("an outsider cannot depend on a hidden issue",
+      refusal onHidden == some s!"dependency issue {grandchild.id.val} not found"),
+    ("…with the refusal a missing issue gets",
+      refusal onMissing == some s!"dependency issue {missing.val} not found"),
+    ("…nor file an issue depending on one",
+      refusal (← call o .post ["issues"]
+        (Json.mkObj [("title", "x"), ("dependencies", toJson #[grandchild.id])]).compress)
+        == some s!"dependency issue {grandchild.id.val} not found"),
+    ("the refused edit changed nothing",
+      ((← ctx.withDb (getIssue · pub.id)).map (·.dependencies.size)) == some 0),
+    ("a member can depend on it", (← call m .patch (issue pubChild) (depsBody [grandchild.id])) matches .ok _),
+    ("an outsider's edit may send back a hidden dependency already there",
+      (← call o .patch (issue pubChild) (depsBody [grandchild.id, pub.id])) matches .ok _),
+    ("…which is kept", sameSet (((← ctx.withDb (getIssue · pubChild.id)).map
+      (·.dependencies.map (·.val.toInt))).getD #[]) (ids [grandchild, pub]))]
+  -- `/issues/repos` names what a member inherits and nothing for an outsider.
+  let repos (actor : Option Actor) : IO (Option Json) := do
+    match ← call actor .get ["issues", "repos"] (query := [("ids", s!"{child.id.val},{pub.id.val}")]) with
+    | .ok j => pure (some j)
+    | .error _ => pure none
+  let repoOf (j : Option Json) (i : Issue) : Option String := do
+    let .arr rs ← j | none
+    let r ← rs.find? (fun r => (r.getObjValAs? Int "issue").toOption == some i.id.val.toInt)
+    (r.getObjVal? "repo").toOption >>= (·.getObjValAs? String "name" |>.toOption)
+  let memberRepos ← repos m
+  let outsiderRepos ← repos o
+  out := out ++ [
+    ("a member's repository is inherited through a restricted ancestor",
+      repoOf memberRepos child == some "root"),
+    ("…and an issue without one answers null",
+      repoOf memberRepos pub == none && (match memberRepos with | some (.arr rs) => rs.size == 2 | _ => false)),
+    ("an outsider is told nothing about a hidden id",
+      match outsiderRepos with | some (.arr rs) => rs.size == 1 && repoOf outsiderRepos child == none | _ => false)]
+  -- A parent cycle written straight into the database, past `setParent`'s refusal: the queries that
+  -- walk the tree must still end, and still hide everything in and under a restricted cycle.
+  let cyc ← ctx.withDb fun db => do
+    let a ← createIssue db { title := "cycle a", visibility := #[staff.id] }
+    let b ← createIssue db { title := "cycle b", parent := some a.id }
+    let c ← createIssue db { title := "under the cycle", parent := some b.id }
+    db.exec s!"UPDATE issues SET parent_id = {b.id.val} WHERE id = {a.id.val}"
+    let outsiderSees ← [a, b, c].mapM (issueVisible db ·.id (some outsider.groups))
+    let memberSees ← [a, b, c].mapM (issueVisible db ·.id (some member.groups))
+    let listed ← listIssues db (some outsider.groups) none none (some "cycle") none
+    let trail ← issueAncestors db c.id (some member.groups)
+    let trailOfVisible ← ancestorsOfVisible db c.id
+    let moved ← try
+        let _ ← updateIssue db b.id { parent := some (some c.id) }
+        pure false
+      catch _ => pure true
+    pure (outsiderSees, memberSees, listed, trail, trailOfVisible, moved)
+  let (outsiderSees, memberSees, listed, trail, trailOfVisible, moved) := cyc
+  out := out ++ [
+    ("a restricted parent cycle is hidden from an outsider", outsiderSees.all (! ·)),
+    ("…along with what is filed under it", listed.isEmpty),
+    ("a member sees the whole cycle", memberSees.all id),
+    ("the ancestor trail of a cyclic chain ends", trail.size > 0 && trail.size ≤ 64),
+    ("…and so does the unchecked one", trailOfVisible.size == trail.size),
+    ("closing another cycle through it is still refused", moved)]
   pure out
 
 /-- Who sees what of an actor record: `/actors`, `/actors/{id}`, an issue's `assignedActors` and the

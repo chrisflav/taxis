@@ -125,20 +125,33 @@ def unreadNotificationCount (db : Conn) (actorId : ActorId) (actorGroups : Optio
   let rows ← (stmt.resultsAs CountRow).toArray
   pure ((rows[0]?.map (·.n.toNatClampNeg)).getD 0)
 
-/-- Mark one notification read, only if it belongs to `actorId`. Returns whether it existed.
-    Does *not* mark it done — reading and resolving are independent. -/
-def markNotificationRead (db : Conn) (id : NotificationId) (actorId : ActorId) : IO Bool := do
-  let rows ← (← db query!"UPDATE notifications SET read = 1 WHERE id = {id} AND actor_id = {actorId} RETURNING id" as NotificationId).toArray
-  pure !rows.isEmpty
+/-- Set `assignments` on notification `id`, only if it belongs to `actorId` and is about an issue
+    they may currently see (`actorGroups` are theirs) — one `listNotifications` would show them.
+    Returns whether it was. -/
+private def updateOwnNotification (db : Conn) (id : NotificationId) (actorId : ActorId)
+    (actorGroups : Option (Array GroupId)) (assignments : String) : IO Bool := do
+  let stmt ← SQLite.prepare db (
+    "UPDATE notifications SET " ++ assignments ++ " WHERE id = ?1 AND actor_id = ?2
+       AND (" ++ visibilitySql actorGroups "issue_id" ++ ")
+     RETURNING id")
+  SQLite.NullableQueryParam.bind stmt 1 (some id.val)
+  SQLite.NullableQueryParam.bind stmt 2 (some actorId.val)
+  pure !(← (stmt.resultsAs NotificationId).toArray).isEmpty
+
+/-- Mark one notification read, only if it belongs to `actorId` and its issue is visible to them.
+    Returns whether it was found. Does *not* mark it done — reading and resolving are independent. -/
+def markNotificationRead (db : Conn) (id : NotificationId) (actorId : ActorId)
+    (actorGroups : Option (Array GroupId)) : IO Bool :=
+  updateOwnNotification db id actorId actorGroups "read = 1"
 
 /-- Mark every one of `actorId`'s notifications read. -/
 def markAllNotificationsRead (db : Conn) (actorId : ActorId) : IO Unit := do
   db exec!"UPDATE notifications SET read = 1 WHERE actor_id = {actorId} AND read = 0"
 
-/-- Mark one notification done (and, implicitly, read), only if it belongs to `actorId`. Returns
-    whether it existed. -/
-def markNotificationDone (db : Conn) (id : NotificationId) (actorId : ActorId) : IO Bool := do
-  let rows ← (← db query!"UPDATE notifications SET read = 1, done = 1 WHERE id = {id} AND actor_id = {actorId} RETURNING id" as NotificationId).toArray
-  pure !rows.isEmpty
+/-- Mark one notification done (and, implicitly, read), only if it belongs to `actorId` and its
+    issue is visible to them. Returns whether it was found. -/
+def markNotificationDone (db : Conn) (id : NotificationId) (actorId : ActorId)
+    (actorGroups : Option (Array GroupId)) : IO Bool :=
+  updateOwnNotification db id actorId actorGroups "read = 1, done = 1"
 
 end Taxis.Db
