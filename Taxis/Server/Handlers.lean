@@ -264,8 +264,9 @@ def issueReposH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let groups := req.actor.map (·.groups)
   let entries ← ctx.readM fun db => do
     let visible ← Db.listIssueIndex db groups (some ids)
+    -- Each of these just passed the visibility filter, so the chain above it is read without it.
     visible.mapM fun e => do
-      let repo ← Repo.issueRepo? db e.id groups
+      let repo ← Repo.visibleIssueRepo? db e.id
       pure (Json.mkObj [("issue", toJson e.id), ("repo", (repo.map repoRefJson).getD Json.null)])
   ok (Json.arr entries)
 
@@ -306,10 +307,25 @@ private def ensureParentVisible (ctx : AppContext) (parent : Option IssueId) (ac
     unless ← ctx.readM (Db.issueVisible · p (actor.map (·.groups))) do
       fail (.unprocessable s!"parent issue {p.val} not found")
 
+/-- An issue may only be made to depend on issues its editor can see, refused with the same error
+    a missing id gets (`Db.setDependencies`): accepting a hidden id where a missing one is refused
+    would answer whether an issue exists. Ids in `kept` — the dependencies the issue already has —
+    pass unchecked, so an edit that sends back the whole set does not fail over one that someone
+    else, who can see it, recorded. -/
+private def ensureDependenciesVisible (ctx : AppContext) (deps : Array IssueId)
+    (actor : Option Actor) (kept : Array IssueId := #[]) : ApiM Unit := do
+  let added := deps.filter fun d => !kept.any (·.val == d.val)
+  if added.isEmpty then return
+  let hidden ← ctx.readM fun db =>
+    added.findM? fun d => do pure !(← Db.issueVisible db d (actor.map (·.groups)))
+  if let some d := hidden then
+    fail (.unprocessable s!"dependency issue {d.val} not found")
+
 def createIssueH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let input ← parseBody IssueInput req.body
   if let some actor := req.actor then ensureVisibilityAllowed actor input.visibility
   ensureParentVisible ctx input.parent req.actor
+  ensureDependenciesVisible ctx input.dependencies req.actor
   let creatorId := req.actor.map (·.id)
   created (toJson (← ctx.dbM (Db.createIssue · input creatorId)))
 
@@ -379,6 +395,10 @@ def updateIssueH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
   ensureIssueVisible ctx ⟨id⟩ req.actor
   let upd ← parseBody IssueUpdate req.body
   if let some p := upd.parent then ensureParentVisible ctx p req.actor
+  if let some ds := upd.dependencies then
+    let kept ← ctx.readM fun db => do
+      pure ((← Db.getIssue db ⟨id⟩).map (·.dependencies) |>.getD #[])
+    ensureDependenciesVisible ctx ds req.actor kept
   match req.actor, upd.visibility with
   | some actor, some vis => ensureVisibilityAllowed actor vis
   | _, _ => pure ()
@@ -759,6 +779,7 @@ def unsubscribeH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResp
   match req.actor with
   | none => fail (.unauthorized "authentication required")
   | some a =>
+    ensureIssueVisible ctx ⟨issueId⟩ req.actor
     ctx.dbM (fun db => Db.removeParticipant db ⟨issueId⟩ a.id)
     ok (Json.mkObj [("participating", Json.bool false)])
 
@@ -790,7 +811,7 @@ def markNotificationReadH (ctx : AppContext) (id : Int64) (req : Req) : ApiM Api
   match req.actor with
   | none => fail (.unauthorized "authentication required")
   | some a =>
-    if ← ctx.dbM (fun db => Db.markNotificationRead db ⟨id⟩ a.id) then
+    if ← ctx.dbM (fun db => Db.markNotificationRead db ⟨id⟩ a.id (some a.groups)) then
       ok (Json.mkObj [("read", Json.bool true)])
     else fail (.notFound s!"notification {id} not found")
 
@@ -805,7 +826,7 @@ def markNotificationDoneH (ctx : AppContext) (id : Int64) (req : Req) : ApiM Api
   match req.actor with
   | none => fail (.unauthorized "authentication required")
   | some a =>
-    if ← ctx.dbM (fun db => Db.markNotificationDone db ⟨id⟩ a.id) then
+    if ← ctx.dbM (fun db => Db.markNotificationDone db ⟨id⟩ a.id (some a.groups)) then
       ok (Json.mkObj [("done", Json.bool true)])
     else fail (.notFound s!"notification {id} not found")
 
@@ -837,6 +858,9 @@ def cancelReviewRequestH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiR
   match req.actor with
   | none => fail (.unauthorized "authentication required")
   | some actor =>
+    -- Before the permission check, whose 403 would otherwise confirm the request exists.
+    ensureAttachedVisible ctx (fun db => do pure ((← Db.getReviewRequest db ⟨id⟩).map (·.issueId)))
+      req.actor s!"review request {id}"
     match ← ctx.dbM (Db.getReviewRequest · ⟨id⟩) with
     | none => fail (.notFound s!"review request {id} not found")
     | some rr =>
