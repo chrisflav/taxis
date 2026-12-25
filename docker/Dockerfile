@@ -11,7 +11,7 @@ RUN npm run build
 
 # ---- Backend build ----
 # No official Lean4 base image is used here: elan is installed directly so the toolchain pinned by
-# lean-toolchain (currently v4.31.0) is fetched exactly as `lake` would locally.
+# lean-toolchain (currently v4.37.1) is fetched exactly as `lake` would locally.
 FROM debian:bookworm-slim AS backend
 # `build-essential` provides a `cc` for leansqlite's bundled SQLite amalgamation (C bindings) —
 # the Lean toolchain's own bundled clang isn't wired up as `cc`. `zlib1g-dev` provides the headers

@@ -16,7 +16,7 @@ package taxis where
   -- the headers explicitly (see docker/Dockerfile).
   moreLinkArgs := #["-lz"]
 
-require leansqlite from git "https://github.com/leanprover/leansqlite" @ "v4.31.0"
+require leansqlite from git "https://github.com/leanprover/leansqlite" @ "v4.37.0"
 
 target gzip.o pkg : FilePath := do
   let oFile := pkg.buildDir / "gzip.o"
